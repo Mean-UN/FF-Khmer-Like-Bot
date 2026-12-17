@@ -29,7 +29,7 @@ from request_usage import install_request_usage
 from datetime import datetime, timezone, timedelta
 from typing import Tuple
 from proto import FreeFire_pb2, main_pb2, AccountPersonalShow_pb2, MajorLoginReq_pb2, MajorLoginRes_pb2, like_pb2, like_count_pb2
-from google.protobuf import json_format, message
+from google.protobuf import json_format
 from google.protobuf import descriptor_pool as _descriptor_pool
 from google.protobuf.json_format import MessageToDict
 from google.protobuf.message import Message
@@ -57,10 +57,14 @@ def load_api_env():
 
 load_api_env()
 
-jwt_rate_limit = JwtRateLimit(os.environ.get(
-    "JWT_RATE_LIMIT_DB", os.path.join(os.path.dirname(os.path.abspath(__file__)), "jwt_rate_limit.sqlite3")))
-token_refresh_rate_limit = JwtRateLimit(os.environ.get(
-    "TOKEN_REFRESH_RATE_LIMIT_DB", os.path.join(os.path.dirname(os.path.abspath(__file__)), "token_refresh_rate_limit.sqlite3")))
+token_refresh_rate_limit = JwtRateLimit(
+    os.environ.get(
+        "TOKEN_REFRESH_RATE_LIMIT_DB",
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "token_refresh_rate_limit.sqlite3"),
+    ),
+    limit=100,
+    window=60,
+)
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -546,12 +550,21 @@ def normalize_bearer_token(token):
 
 def decode_jwt_payload(token):
     try:
-        raw_token = str(token or "").replace("Bearer ", "", 1).strip()
+        raw_token = str(token or "").strip()
+        if raw_token[:7].lower() == "bearer ":
+            raw_token = raw_token[7:].strip()
         parts = raw_token.split(".")
-        if len(parts) < 2:
+        if len(parts) != 3 or any(not part for part in parts):
             return {}
-        payload = parts[1] + "=" * ((4 - len(parts[1]) % 4) % 4)
-        return json.loads(base64.urlsafe_b64decode(payload).decode("utf-8"))
+        payload = parts[1]
+        # JWT uses unpadded base64url. Validate the alphabet and padding rather
+        # than allowing the decoder to silently ignore malformed characters.
+        if any(char not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_" for char in payload):
+            return {}
+        payload += "=" * ((4 - len(payload) % 4) % 4)
+        decoded = base64.b64decode(payload, altchars=b"-_", validate=True)
+        claims = json.loads(decoded.decode("utf-8"))
+        return claims if isinstance(claims, dict) else {}
     except Exception:
         return {}
 
@@ -727,54 +740,6 @@ def assign_likeff_slot(uid):
 
     raise RuntimeError(f"All {LIKEFF_SLOT_COUNT} LikeFF slots are already full today")
 
-def validate_like_jwt(session, token, account_id, region):
-    """Check JWT metadata and authenticate a read of the sender's own profile."""
-    raw_token = str(token or "")
-    if len(raw_token.split(".")) != 3 or any(not part for part in raw_token.split(".")):
-        raise ValueError("Malformed JWT returned by MajorLogin")
-    try:
-        header_part, _, signature_part = raw_token.split(".")
-        header = json.loads(base64.urlsafe_b64decode(header_part + '=' * (-len(header_part) % 4)))
-        signature = base64.b64decode(signature_part + '=' * (-len(signature_part) % 4), altchars=b'-_', validate=True)
-    except (ValueError, UnicodeError):
-        raise ValueError("Malformed JWT header or signature") from None
-    if not isinstance(header, dict) or not header.get('alg') or header.get('alg') == 'none':
-        raise ValueError("JWT signing algorithm missing or invalid")
-    if header.get('alg') == 'HS256' and len(signature) != 32:
-        raise ValueError("Malformed HS256 signature length")
-    claims = decode_jwt_payload(raw_token)
-    if not isinstance(claims, dict):
-        raise ValueError("Malformed JWT claims")
-    expires = claims.get("exp")
-    if isinstance(expires, bool) or not isinstance(expires, (int, float)) or not (expires > time.time() + 60):
-        raise ValueError("JWT expiry missing, expired or too close to expiry")
-    account_id = str(account_id or "")
-    if not account_id.isdigit() or int(account_id) <= 0:
-        raise ValueError("JWT account ID missing")
-    if claims.get("account_id") is not None and str(claims["account_id"]) != account_id:
-        raise ValueError("JWT account ID does not match login response")
-    region = normalize_region(region)
-    if region not in REGNS:
-        raise ValueError("JWT region missing or unsupported")
-    if claims.get("lock_region") and not is_region_match(region, claims["lock_region"]):
-        raise ValueError("JWT region does not match login response")
-    response = session.post(
-        like_server_url(region) + "/GetPlayerPersonalShow",
-        data=create_like_count_payload(account_id), headers=like_headers(raw_token), timeout=15)
-    response.raise_for_status()
-    profile = like_count_pb2.Info()
-    try:
-        profile.ParseFromString(response.content)
-    except message.DecodeError:
-        raise ValueError("JWT profile validation returned invalid protobuf") from None
-    info = get_like_account_info(json_format.MessageToDict(profile))
-    if str(info.get("UID")) != account_id:
-        raise ValueError("JWT profile validation did not return the expected account")
-    return {"profile_http_status": response.status_code,
-            "checked_at": datetime.now(timezone.utc).isoformat(),
-            "like_profile_verified": False}
-
-
 def fetch_guest_jwt_for_like(uid, password, session=None):
     token_refresh_rate_limit.wait()
     session = session if session is not None else http_session
@@ -786,14 +751,12 @@ def fetch_guest_jwt_for_like(uid, password, session=None):
     jwt_payload = decode_jwt_payload(jwt_token)
     account_id = major_login.get("account_id") or jwt_payload.get("account_id")
     region = major_login.get("lock_region") or major_login.get("noti_region") or jwt_payload.get("lock_region")
-    validation = validate_like_jwt(session, jwt_token, account_id, region)
     return {
         "uid": str(uid),
         "account_id": account_id,
         "name": extract_nickname_from_jwt(jwt_token),
         "region": region,
         "token": jwt_token,
-        "validation": validation,
     }
 
 def fetch_guest_jwt_for_like_with_retry(uid, password, max_retries=LIKE_TOKEN_MAX_RETRIES, retry_delay=LIKE_TOKEN_RETRY_DELAY, session=None):
@@ -803,8 +766,19 @@ def fetch_guest_jwt_for_like_with_retry(uid, password, max_retries=LIKE_TOKEN_MA
             return fetch_guest_jwt_for_like(uid, password, session=session) if session is not None else fetch_guest_jwt_for_like(uid, password)
         except Exception as e:
             last_error = e
+            response = getattr(e, "response", None)
+            is_rate_limited = response is not None and response.status_code == 429
+            if is_rate_limited and attempt >= min(max_retries, 3):
+                break
             if attempt < max_retries:
-                time.sleep(retry_delay)
+                delay = min(30.0, retry_delay * (2 ** (attempt - 1)))
+                if is_rate_limited:
+                    retry_after = response.headers.get("Retry-After", "")
+                    try:
+                        delay = max(delay, min(180.0, float(retry_after)))
+                    except (TypeError, ValueError):
+                        delay = max(delay, min(180.0, 15.0 * (2 ** (attempt - 1))))
+                time.sleep(delay)
     raise last_error
 
 def update_tokens_from_uidpass(uidpass_file, token_file):
@@ -824,6 +798,14 @@ def update_tokens_from_uidpass(uidpass_file, token_file):
 
     tokens = []
     failures = []
+    try:
+        with open(token_file, "r", encoding="utf-8") as f:
+            existing = json.load(f)
+        if not isinstance(existing, list):
+            existing = []
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        existing = []
+
     for account in accounts:
         uid = account.get("uid") if isinstance(account, dict) else None
         password = account.get("password") if isinstance(account, dict) else None
@@ -833,11 +815,34 @@ def update_tokens_from_uidpass(uidpass_file, token_file):
         try:
             tokens.append(fetch_guest_jwt_for_like_with_retry(uid, password))
         except Exception as e:
-            failures.append({"uid": uid, "error": str(e)})
+            response = getattr(e, "response", None)
+            if response is not None and response.status_code == 429:
+                error = "Guest authentication rate limited (HTTP 429); previous token retained if available"
+            else:
+                error = str(e)
+            failures.append({"uid": uid, "error": error})
+
+    # Merge successful refreshes into the old file so a temporary upstream
+    # failure does not delete a still-usable token for that account.
+    merged = []
+    refreshed_by_uid = {str(item.get("uid")): item for item in tokens}
+    emitted = set()
+    for item in existing:
+        if not isinstance(item, dict) or item.get("uid") is None:
+            merged.append(item)
+            continue
+        uid = str(item["uid"])
+        merged.append(refreshed_by_uid.get(uid, item))
+        emitted.add(uid)
+    for item in tokens:
+        uid = str(item.get("uid"))
+        if uid not in emitted:
+            merged.append(item)
+            emitted.add(uid)
 
     try:
         with open(token_file, "w", encoding="utf-8") as f:
-            json.dump(tokens, f, ensure_ascii=False, indent=4)
+            json.dump(merged, f, ensure_ascii=False, indent=4)
         print(f"{token_file} updated with {len(tokens)} token(s).")
     except Exception as e:
         print(f"Failed to write {token_file}: {e}")
@@ -1201,12 +1206,14 @@ async def Bmw(reg):
             return jwt_protocol.major_login(session, open_id, access_token)
 
     msg = await asyncio.to_thread(login)
-    if not msg.get("token") or not msg.get("server_url"):
-        raise ValueError("Regional login did not return token/server_url")
+    if not msg.get("token"):
+        raise ValueError("Regional login did not return token")
+    actual_region = normalize_region(msg.get("lock_region") or reg) or reg
+    server = msg.get("server_url") or like_server_url(actual_region)
     TOKENS[reg] = {
         "token": normalize_bearer_token(msg["token"]),
-        "region": msg.get("lock_region") or reg,
-        "server": msg["server_url"].rstrip("/"),
+        "region": actual_region,
+        "server": server.rstrip("/"),
         "expires": time.time() + min(int(msg.get("ttl") or 25200), 25200),
     }
 
@@ -1238,12 +1245,35 @@ async def RtY(reg):
 
 async def LoL(uid, unk, reg, ep):
     payload = await QwE(json.dumps({'a': uid, 'b': unk}), main_pb2.GetPlayerPersonalShow())
-    data_enc = BmwNoiNoiBmvYasYas(G, F, payload)
-    token, lock, server = await RtY(reg)
-    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as cl:
-        res = await cl.post(server+ep, data=data_enc, headers={'User-Agent': "Dalvik/2.1.0 (Linux; U; Android 13; CPH2095 Build/RKQ1.211119.001)", 'Connection': "Keep-Alive", 'Accept-Encoding': "gzip", 'Content-Type': "application/octet-stream", 'Expect': "100-continue", 'Authorization': token, 'X-Unity-Version': "2018.4.11f1", 'X-GA': "v1 1", 'ReleaseVersion': jwt_protocol.RELEASE_VERSION})
+    # Use the shared OB56 game-service AES pair; using the legacy G/F pair
+    # makes GetPlayerPersonalShow return HTTP 500 on the tested server.
+    data_enc = jwt_protocol.encrypt_game_payload(payload)
+    for attempt in range(2):
+        if attempt == 0:
+            token, _, server = await RtY(reg)
+        else:
+            # Refresh once if the profile server rejects an expired JWT.
+            await Bmw(reg)
+            token, _, server = await RtY(reg)
+        headers = {
+            'User-Agent': jwt_protocol.UNITY_USER_AGENT,
+            'Connection': 'Keep-Alive',
+            'Accept-Encoding': 'gzip',
+            'Content-Type': 'application/octet-stream',
+            'Expect': '100-continue',
+            'Authorization': normalize_bearer_token(token),
+            'X-GA-SV': str(int(time.time())),
+            'X-Unity-Version': jwt_protocol.UNITY_VERSION,
+            'X-GA': 'v1 1',
+            'ReleaseVersion': jwt_protocol.RELEASE_VERSION,
+        }
+        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as cl:
+            res = await cl.post(server + ep, data=data_enc, headers=headers)
+        if res.status_code in (401, 403) and attempt == 0:
+            continue
         res.raise_for_status()
         return json.loads(json_format.MessageToJson(PoI(res.content, AccountPersonalShow_pb2.AccountPersonalShowInfo)))
+    raise RuntimeError("Profile request unauthorized after JWT refresh")
 
 def like_headers(token):
     return {
@@ -1273,10 +1303,10 @@ def create_like_payload(uid, region):
     msg = like_pb2.like()
     msg.uid = int(uid)
     msg.region = region
-    return BmwNoiNoiBmvYasYas(G, F, msg.SerializeToString())
+    return jwt_protocol.encrypt_game_payload(msg.SerializeToString())
 
 def create_like_count_payload(uid):
-    return BmwNoiNoiBmvYasYas(G, F, build_proto({1: int(uid), 2: 1}))
+    return jwt_protocol.encrypt_game_payload(build_proto({1: int(uid), 2: 1}))
 
 async def fetch_like_info(uid, region, token=None):
     server = like_server_url(region)
@@ -1435,14 +1465,6 @@ def jwt_login():
         return jsonify({"status": "error", "message": "Provide uid and pw, or access_token"}), 400
     if not access_token and not str(uid).isdigit():
         return jsonify({"status": "error", "message": "uid must be a number"}), 400
-    retry_after = jwt_rate_limit.reserve()
-    if retry_after:
-        response = jsonify({"status": "error", "code": "JWT_RATE_LIMIT_EXCEEDED",
-                            "message": "JWT generation limit reached: 100 requests per minute",
-                            "retry_after": retry_after})
-        response.status_code = 429
-        response.headers['Retry-After'] = str(retry_after)
-        return response
     response_payload = {"creator": "MEAN²", "status": "success", "Guest_Auth": None, "MajorLogin": None}
     try:
         if access_token:
@@ -1453,13 +1475,10 @@ def jwt_login():
         response_payload['Guest_Auth'] = convert_timestamps_to_human(auth_data)
     except (requests.RequestException, ValueError):
         return jsonify({"status": "error", "message": "Guest authentication or token inspection failed"}), 401
+    stage = "MajorLogin"
     try:
         major_dict = dict(jwt_protocol.major_login(http_session, open_id, access_token))
         claims = decode_jwt_payload(major_dict.get('token'))
-        response_payload['TokenValidation'] = validate_like_jwt(
-            http_session, major_dict.get('token'),
-            major_dict.get('account_id') or claims.get('account_id'),
-            major_dict.get('lock_region') or claims.get('lock_region'))
         for field in ('account_id', 'lock_region', 'noti_region'):
             if not major_dict.get(field) and claims.get(field) is not None:
                 major_dict[field] = claims[field]
@@ -1483,8 +1502,11 @@ def jwt_login():
         response_payload["MajorLogin"] = convert_timestamps_to_human(ordered_major_dict)
         return jsonify(response_payload), 200
 
-    except (requests.RequestException, ValueError):
-        return jsonify({"status": "error", "message": "MajorLogin or JWT profile validation failed"}), 502
+    except (requests.RequestException, ValueError) as exc:
+        # Include safe diagnostic detail (exception messages from these helpers
+        # contain endpoint/status or validation reason, never credentials/JWTs).
+        app.logger.warning("JWT request failed during %s: %s", stage, exc)
+        return jsonify({"status": "error", "stage": stage, "message": str(exc)}), 502
 
 @FAHHHH.route('/access-token', methods=['GET', 'POST'])
 def access_token_api():
@@ -1618,7 +1640,9 @@ def OMG():
 
 def fetch_player_personal_show(uid):
     uid = str(uid)
-    candidates = [get_cached_region(uid), UID_MEMORY.get(uid), *sorted(REGNS)]
+    # SG is the preferred profile server; retain saved/known regions and then
+    # probe every remaining configured region as fallbacks.
+    candidates = ["SG", get_cached_region(uid), UID_MEMORY.get(uid), *sorted(REGNS)]
     tried = set()
     for candidate in candidates:
         reg = normalize_region(candidate)

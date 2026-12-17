@@ -1,8 +1,9 @@
-"""Shared JWT login protocol adapted from the supplied OB55 reference."""
+"""Shared JWT login protocol using the supplied OB56 client values."""
 import base64
 import gzip
 import json
 import re
+import time
 import zlib
 from datetime import datetime
 from urllib.parse import urlencode
@@ -14,23 +15,25 @@ from google.protobuf.json_format import MessageToDict
 from google.protobuf.message import DecodeError
 from proto import MajorLoginReq_pb2, MajorLoginRes_pb2
 
-CLIENT_VERSION = "1.132.3"
-CLIENT_VERSION_CODE = "2024010012"
-RELEASE_VERSION = "OB55"
+CLIENT_VERSION = "1.135.3"
+CLIENT_VERSION_CODE = "2019121489"
+RELEASE_VERSION = "OB56"
 CLIENT_ID = "100067"
-UNITY_USER_AGENT = "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)"
+UNITY_VERSION = "2018.4.12f1"
+UNITY_USER_AGENT = f"UnityPlayer/{UNITY_VERSION} (UnityWebRequest/1.0, libcurl/8.5.0-DEV)"
 OAUTH_USER_AGENT = "GarenaMSDK/5.5.2P3(SM-A515F;Android 12;en-US;IND;)"
 # Build/version headers exactly as sent by the supplied reference login.
-GA_SDK_VERSION = "1789534056"
-PLAY_VERSION = "1.132.1"
+PLAY_VERSION = "1.135.3"
 REQUEST_TIMEOUT = 30
+RESPONSE_PREFIX_SIZE = 64
 OAUTH_URL = "https://ffmconnect.live.gop.garenanow.com/oauth/guest/token/grant"
 OAUTH_FALLBACK_URLS = ("https://100067.connect.garena.com/oauth/guest/token/grant",)
 INSPECT_URL = "https://100067.connect.garena.com/oauth/token/inspect"
 MAJOR_LOGIN_URL = "https://loginbp.ppmainecoonghj.com/MajorLogin"
 MAJOR_LOGIN_FALLBACK_URLS = ("https://loginbp.ggblueshark.com/MajorLogin",)
-PROTO_KEY = b'Yg&tc%DEuh6%Zc^8'
-PROTO_IV = b'6oyZDr22E3ychjM%'
+# OB56 MajorLogin encryption values from the supplied implementation.
+PROTO_KEY = b'4>!?DMF*4U+:T$.4'
+PROTO_IV = b'tru1*eN!tIC.b}j~'
 
 
 def oauth_headers(user_agent):
@@ -63,6 +66,11 @@ def generate_access_token(session, uid, password, client_secret):
             response.raise_for_status()
             auth = response.json()
         except (requests.RequestException, ValueError) as exc:
+            response = getattr(exc, "response", None)
+            # A 429 is a shared guest-grant quota signal. Calling the fallback
+            # host immediately only adds another request during the cooldown.
+            if response is not None and response.status_code == 429:
+                raise
             failures.append(f"{url}: {exc}")
             continue
         credentials = read_oauth_credentials(auth)
@@ -98,7 +106,7 @@ def parse_login_response(data):
     response = MajorLoginRes_pb2.MajorLoginRes()
     try:
         response.ParseFromString(data)
-    except DecodeError:
+    except (DecodeError, UnicodeDecodeError):
         pass
     else:
         if response.token:
@@ -112,11 +120,14 @@ def parse_login_response(data):
         except ValueError:
             pass
     for candidate in candidates:
-        for offset in range(min(64, len(candidate))):
+        offsets = ([RESPONSE_PREFIX_SIZE]
+                   if len(candidate) > RESPONSE_PREFIX_SIZE else [])
+        offsets.extend(range(min(RESPONSE_PREFIX_SIZE, len(candidate))))
+        for offset in offsets:
             response = MajorLoginRes_pb2.MajorLoginRes()
             try:
                 response.ParseFromString(candidate[offset:])
-            except DecodeError:
+            except (DecodeError, UnicodeDecodeError):
                 continue
             if response.token:
                 return MessageToDict(response, preserving_proto_field_name=True)
@@ -162,9 +173,9 @@ def login_headers():
     """Header set sent by the supplied reference login."""
     return {
         "User-Agent": UNITY_USER_AGENT, "Accept": "*/*", "Accept-Encoding": "deflate, gzip",
-        "X-Ga-Sv": GA_SDK_VERSION, "Authorization": "Bearer", "X-GA": "v1 1",
+        "X-Ga-Sv": str(int(time.time())), "Authorization": "Bearer", "X-GA": "v1 1",
         "ReleaseVersion": RELEASE_VERSION, "Content-Type": "application/x-www-form-urlencoded",
-        "X-Unity-Version": "2018.4.12f1", "PlAy_VeR": PLAY_VERSION, "Ob_VeR": RELEASE_VERSION,
+        "X-Unity-Version": UNITY_VERSION, "PlAy_VeR": PLAY_VERSION, "Ob_VeR": RELEASE_VERSION,
     }
 
 
@@ -174,13 +185,80 @@ def fingerprint_login_headers():
         "User-Agent": UNITY_USER_AGENT, "Accept": "*/*", "Accept-Encoding": "deflate, gzip",
         "X-Ga-Sv": str(int(datetime.now().timestamp())), "Authorization": "Bearer",
         "X-GA": "v1 1", "ReleaseVersion": RELEASE_VERSION,
-        "Content-Type": "application/x-www-form-urlencoded", "X-Unity-Version": "2018.4.12f1",
+        "Content-Type": "application/x-www-form-urlencoded", "X-Unity-Version": UNITY_VERSION,
     }
 
 
-def encrypt_login_request(request):
-    payload = request.SerializeToString()
+def encrypt_game_payload(payload):
+    """Encrypt an OB56 game-service protobuf with its shared AES-CBC pair."""
+    if not isinstance(payload, bytes):
+        payload = payload.SerializeToString()
     return AES.new(PROTO_KEY, AES.MODE_CBC, PROTO_IV).encrypt(pad(payload, AES.block_size))
+
+
+def encrypt_login_request(request):
+    return encrypt_game_payload(request)
+
+
+def _encode_varint(value):
+    if value < 0:
+        raise ValueError("MajorLogin integer fields must be non-negative")
+    output = bytearray()
+    while value > 0x7f:
+        output.append((value & 0x7f) | 0x80)
+        value >>= 7
+    output.append(value)
+    return bytes(output)
+
+
+def _encode_ob56_fields(fields):
+    """Encode the full OB56 MajorLogin field map, including newer unknown fields."""
+    packet = bytearray()
+    for number, value in fields.items():
+        if isinstance(value, bool):
+            packet.extend(_encode_varint((number << 3) | 0))
+            packet.extend(_encode_varint(int(value)))
+        elif isinstance(value, int):
+            packet.extend(_encode_varint((number << 3) | 0))
+            packet.extend(_encode_varint(value))
+        elif isinstance(value, (str, bytes)):
+            encoded = value.encode("utf-8") if isinstance(value, str) else value
+            packet.extend(_encode_varint((number << 3) | 2))
+            packet.extend(_encode_varint(len(encoded)))
+            packet.extend(encoded)
+        else:
+            raise TypeError(f"Unsupported MajorLogin field value for field {number}")
+    return bytes(packet)
+
+
+def build_ob56_major_login_request(open_id, access_token, region="BD", lang="bn"):
+    """Build the complete OB56 fingerprint request supplied for this project."""
+    return _encode_ob56_fields({
+        3: datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        4: "free fire", 5: 1, 7: CLIENT_VERSION,
+        8: "Android OS 15 / API-35 (AP3A.240617.008/T.R4T2.24e2a71-650ec)",
+        9: "Handheld", 10: "airtel now cirkle", 11: "WIFI",
+        12: 1666, 13: 750, 14: "360", 15: "ARM64 FP ASIMD AES | 2000 | 8",
+        16: 7723, 17: "Mali-G52 MC2",
+        18: "OpenGL ES 3.2 v1.r49p1-03bet0.19498e0ae1d5dac223383c39a2e58f04",
+        19: "Google|3744f365-78fe-424a-871e-f77a0a095356", 20: "103.109.214.50",
+        21: lang, 22: open_id, 23: "8", 24: "Handheld", 25: "realme RMX3710",
+        26: region, 29: access_token, 30: 1,
+        41: "airtel now cirkle", 42: "WIFI",
+        57: "7428b253defc164018c604a1ebbfebdf",
+        60: 225554, 61: 155321, 62: 733, 64: 155845, 65: 225554, 66: 155845,
+        67: 225554, 73: 2,
+        74: "/data/app/~~ln8dFa29BUuPBtG4A-WwXQ==/com.dts.freefireth-tXx7bnxvKbykwJzwnEHs2Q==/lib/arm64",
+        76: 1,
+        77: "b8e0cd5e295eee42f5860d3c86e483dd|/data/app/~~ln8dFa29BUuPBtG4A-WwXQ==/com.dts.freefireth-tXx7bnxvKbykwJzwnEHs2Q==/base.apk",
+        78: 3, 79: 2, 81: "64", 83: CLIENT_VERSION_CODE, 85: 3,
+        86: "OpenGLES2", 87: 8191, 88: 8, 92: 9754, 93: "android",
+        94: "KqsHT+PFj/2sTPjf+unI9C5rnnStUzOFVqOADw9TI8tgL2bTnmzrBM/dEzyqy4BtAVua+w9mgLRIMrjXa67/qXm0pz5uQWsxC6sd8Um7OmMNHRmy",
+        95: 111207, 96: '{"cur_rate":[60,45,90],"support_etc2":false}', 97: 1,
+        99: "4", 100: "4", 102: "4455414f055f5f0336", 104: 52972, 105: 1,
+        106: "https://dl-bs.ggpolarbear.com/live/ABHotUpdates/|https://core-bs.ggpolarbear.com/live/ABHotUpdates/|6b2078db9d22dd98f8e9386a39af8462",
+        107: "c8e41b7a93f02d56e1a94c7b8203f5d1",
+    })
 
 
 def build_login_request(open_id, access_token):
@@ -194,8 +272,11 @@ def build_login_request(open_id, access_token):
 
 
 def major_login(session, open_id, access_token):
-    """Reference host with the minimal request; the fingerprint host is a fallback."""
-    attempts = [(MAJOR_LOGIN_URL, build_login_request(open_id, access_token), login_headers())]
+    """Try the supplied full OB56 body first, then compatible request variants."""
+    attempts = [
+        (MAJOR_LOGIN_URL, build_ob56_major_login_request(open_id, access_token), login_headers()),
+        (MAJOR_LOGIN_URL, build_login_request(open_id, access_token), login_headers()),
+    ]
     attempts += [(url, build_major_login_request(open_id, access_token), fingerprint_login_headers())
                  for url in MAJOR_LOGIN_FALLBACK_URLS]
     failures = []
@@ -206,6 +287,11 @@ def major_login(session, open_id, access_token):
             response.raise_for_status()
             return parse_login_response(response.content)
         except (requests.RequestException, ValueError) as exc:
+            failed_response = getattr(exc, "response", None)
+            # Preserve upstream throttling so the refresh worker can honor
+            # Retry-After instead of immediately probing another login host.
+            if failed_response is not None and failed_response.status_code == 429:
+                raise
             failures.append(f"{url}: {exc}")
     raise ValueError("MajorLogin did not return a JWT token (" + "; ".join(failures) + ")")
 

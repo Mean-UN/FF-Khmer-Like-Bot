@@ -69,6 +69,18 @@ class SharedProfileLookupTests(unittest.TestCase):
                 self.assertIn('No like tokens', response.json['error'])
                 lookup.assert_not_called()
 
+    def test_ffinfo_checks_sg_before_cached_region(self):
+        uid = '554940705'
+        profile_data = {'basicInfo': {'accountId': uid, 'region': 'SG'}}
+        with patch.object(lssj, 'get_cached_region', return_value='BD'), \
+             patch.dict(lssj.UID_MEMORY, {uid: 'BD'}, clear=True), \
+             patch.object(lssj, 'LoL', new_callable=AsyncMock, return_value=profile_data) as profile, \
+             patch.object(lssj, 'set_cached_region'):
+            data, region = lssj.fetch_player_personal_show(uid)
+
+        self.assertEqual((data, region), (profile_data, 'SG'))
+        self.assertEqual(profile.await_args.args[2], 'SG')
+
     def test_missing_or_wrong_player_region_never_cached(self):
         for basic in ({}, {'accountId': '123', 'region': 'SG'}, {'accountId': '456'}):
             with patch.object(lssj, 'get_cached_region', return_value=None), patch.dict(lssj.UID_MEMORY, clear=True), patch.object(lssj, 'REGNS', {'SG'}), patch.object(lssj, 'LoL', new_callable=AsyncMock, return_value={'basicInfo': basic}), patch.object(lssj, 'set_cached_region') as save:

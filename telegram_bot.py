@@ -3426,11 +3426,18 @@ def process_jwtcheck(message, uid, password):
     status_msg = bot.send_message(message.chat.id, "⏳ Checking JWT...\n━━━━━━━━━━━━━━━━━━\nPlease wait.", parse_mode=None)
     data = call_api("jwt", {"uid": uid, "pw": password})
     if data.get("status") != "success" or not data.get("MajorLogin"):
-        error_text = data.get("message") or data.get("error") or "JWT check failed"
+        raw_error = str(data.get("message") or data.get("error") or "")
+        if "MajorLogin did not return a JWT token" in raw_error:
+            error_text = "MajorLogin did not return a JWT token."
+        elif "Guest authentication" in raw_error or "OAuth" in raw_error:
+            error_text = "Guest login failed. Check the credentials and try again."
+        else:
+            error_text = "JWT generation failed. Please try again later."
         bot.edit_message_text(
             chat_id=status_msg.chat.id,
             message_id=status_msg.message_id,
             text=f"❌ JWT CHECK FAILED\n━━━━━━━━━━━━━━━━━━\n{error_text}",
+            parse_mode=None,
         )
         return
     text = format_jwt_check(data)

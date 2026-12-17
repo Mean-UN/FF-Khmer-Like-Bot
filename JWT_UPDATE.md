@@ -1,6 +1,6 @@
 # JWT protocol update
 
-The supplied reference is integrated in `jwt_protocol.py`, using its OB55 / 1.132.3 values and version code `2024010012`. These values are taken from the reference, not independently verified against the live service.
+The JWT login protocol in `jwt_protocol.py` uses the supplied OB56 values: release `OB56`, client/play version `1.135.3`, client version code `2019121229`, SDK header value `1789556611`, and the request AES key/IV. The full supplied MajorLogin body is attempted first, followed by the minimal request and fingerprint-host fallback. These values came from the supplied code and have not been independently verified against the live service.
 
 ## API usage
 
@@ -28,18 +28,11 @@ The response retains `Guest_Auth` and `MajorLogin`, including `MajorLogin.jwt_to
 
 ## Function compatibility
 
-### JWT endpoint quota
+### JWT endpoint request limits
 
-`GET /jwt` and `POST /jwt` share a global quota of 100 valid-input requests
-in any rolling 60-second window. Failed authentication attempts also consume
-quota; missing or invalid inputs do not. Excess requests return HTTP 429,
-`code: JWT_RATE_LIMIT_EXCEEDED`, `retry_after` seconds and a `Retry-After` header.
-No authentication request is sent when the quota is exhausted.
-
-The SQLite quota persists across restarts and is shared by workers using the
-same file. Set `JWT_RATE_LIMIT_DB` to a persistent local path if needed; it defaults
-to `jwt_rate_limit.sqlite3` beside the API. Separate hosts have separate quotas.
-Internal like-token refresh functions are outside this endpoint quota.
+`GET /jwt` and `POST /jwt` have no local per-minute quota. The upstream guest
+authentication service may still throttle requests or return HTTP 429. Internal
+like-token refresh keeps its separate pacing to reduce guest OAuth throttling.
 
 | Existing function | Integration |
 | --- | --- |
@@ -63,7 +56,7 @@ Run `python -m unittest test_jwt_protocol test_token_refresh test_slot_integrati
 
 ## Like API reference update
 
-`/like` and `/likeff` now use the latest supplied like reference's Unity 2018.4.12f1 user agent and OB55 headers. The release value is shared with `jwt_protocol.RELEASE_VERSION`. Raw JWTs and already prefixed Bearer tokens are both accepted internally.
+`/like` and `/likeff` use the Unity 2018.4.12f1 user agent and the release value shared with `jwt_protocol.RELEASE_VERSION`. Raw JWTs and already prefixed Bearer tokens are both accepted internally.
 
 `like_server_url` selects the India host for IND, the US host for BR/US/SAC/NA, and `clientbp.ppmainecoonghj.com` for other supported regions. `fetch_like_info` and `send_like_requests` use saved JWTs directly; the existing regional-token login remains a fallback when no token is available.
 
@@ -86,13 +79,11 @@ A local audit found slot 1 contains 220 unique JWTs for 220 unique SG account ID
 The latest function-by-function reference comparison is in `LIKE_REFERENCE_REVIEW.md`.
 
 
-## JWT rejection fix and refresh validation
+## JWT parsing and refresh
 
 The reference regex fallback could consume the following protobuf field tag (`0x48`, ASCII `H`) as part of the JWT signature. The fallback now reads field 8's declared protobuf length. Unframed regex extraction is rejected rather than guessing where a signature ends.
 
-Both `/jwt` and like-token refresh validate token structure, HS256 signature length, expiry (at least 60 seconds remaining), account ID and region consistency. They then authenticate a read of the sender's own profile using the same client host and headers as likes. Only an HTTP-success response containing the expected account passes. A 401, malformed profile, wrong account or invalid token makes refresh fail instead of counting as success.
-
-Successful refreshed entries include `validation.profile_http_status`, `validation.checked_at`, and `validation.like_profile_verified: false`. `/jwt` returns the same metadata under `TokenValidation`. These checks do not locally verify the JWT signature or prove acceptance by LikeProfile; the profile server checks authentication. Later expiration or session invalidation can still cause 401.
+Both `/jwt` and like-token refresh return the JWT issued by MajorLogin without calling `GetPlayerPersonalShow`. Refreshed token entries do not include profile-validation metadata. A later game-service request can still reject an expired or invalidated JWT.
 
 A local audit found 89 tokens in slot 1 and five in slot 2 with an extra trailing H. At audit time all 229 local saved tokens were past expiry. One affected slot-1 account was refreshed with the fixed parser, returned a 43-character HS256 signature, passed the read-only profile check with HTTP 200, and was saved. Other entries were not refreshed in this check. No live likes were sent.
 

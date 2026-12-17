@@ -1,4 +1,6 @@
-"""Offline checks for the supplied OB55 like request protocol."""
+"""Offline checks for the OB56 like request protocol."""
+from Crypto.Cipher import AES
+from Crypto.Util.Padding import unpad
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 import lssj
@@ -10,12 +12,20 @@ class LikeProtocolTests(unittest.IsolatedAsyncioTestCase):
             headers = lssj.like_headers(token)
             self.assertEqual(headers['Authorization'], 'Bearer example-token')
             self.assertEqual(headers['ReleaseVersion'], lssj.jwt_protocol.RELEASE_VERSION)
+            self.assertEqual(headers['ReleaseVersion'], 'OB56')
             self.assertIn('UnityPlayer/2018.4.12f1', headers['User-Agent'])
             self.assertEqual(headers['X-Unity-Version'], '2018.4.12f1')
         for region in ('BR', 'US', 'SAC', 'NA'):
             self.assertEqual(lssj.like_server_url(region), 'https://client.us.freefiremobile.com')
         self.assertEqual(lssj.like_server_url('ind'), 'https://client.ind.freefiremobile.com')
         self.assertEqual(lssj.like_server_url('BD'), 'https://clientbp.ppmainecoonghj.com')
+
+    def test_like_payloads_use_ob56_key_and_iv(self):
+        for encrypted in (lssj.create_like_payload('123', 'SG'),
+                          lssj.create_like_count_payload('123')):
+            plaintext = unpad(AES.new(lssj.jwt_protocol.PROTO_KEY, AES.MODE_CBC,
+                                       lssj.jwt_protocol.PROTO_IV).decrypt(encrypted), 16)
+            self.assertTrue(plaintext)
 
     async def test_saved_tokens_send_without_legacy_login(self):
         with patch.object(lssj, 'RtY', new_callable=AsyncMock) as login, patch.object(lssj, 'send_like_request', new_callable=AsyncMock, return_value=200) as send:

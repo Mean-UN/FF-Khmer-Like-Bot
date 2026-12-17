@@ -219,13 +219,19 @@ class RefreshTests(unittest.TestCase):
 
     def test_rate_limit_retry_after_is_respected(self):
         module = self.load_updater()
-        response = SimpleNamespace(status_code=429, headers={"Retry-After": "20"})
+        response = SimpleNamespace(status_code=429, headers={"Retry-After": "120"})
         error = module.requests.HTTPError("rate limited", response=response)
         module.lssj.fetch_guest_jwt_for_like_with_retry = Mock(side_effect=[error, {"token": "ok"}])
         with patch.object(module.requests, "Session"), patch.object(module.time, "sleep") as sleep:
             module.fetch_jwt("1", "fake")
-        self.assertGreaterEqual(sleep.call_args.args[0], 20)
-        self.assertLessEqual(sleep.call_args.args[0], 21)
+        self.assertGreaterEqual(sleep.call_args.args[0], 120)
+        self.assertLessEqual(sleep.call_args.args[0], 121)
+
+    def test_failure_report_shows_safe_aggregate_error_categories(self):
+        output = 'REFRESH_ERRORS {"HTTP_429": 4, "ValueError": 2}'
+        report = failure_report("likeff", 2, output)
+        self.assertIn("Error categories: HTTP_429 ×4, ValueError ×2", report)
+        self.assertNotIn("password", report.lower())
 
     def test_three_slots_parallel_and_summary_counts(self):
         barrier = threading.Barrier(3)

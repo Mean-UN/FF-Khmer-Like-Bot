@@ -62,7 +62,7 @@ def fetch_jwt(uid, password):
                     if response is not None:
                         retry_after = response.headers.get("Retry-After", "")
                         if str(retry_after).isdigit():
-                            delay = max(delay, min(60, int(retry_after)))
+                            delay = max(delay, min(180, int(retry_after)))
                     time.sleep(delay + random.uniform(0, 1))
     except BaseException as exc:
         if isinstance(exc, KeyboardInterrupt):

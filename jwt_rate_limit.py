@@ -1,15 +1,18 @@
-"""Persistent, cross-worker sliding-window quota for the JWT endpoint."""
+"""Persistent, cross-worker sliding-window request quota."""
 import math
 import sqlite3
 import time
 
 
 class JwtRateLimit:
-    LIMIT = 100
+    LIMIT = 250
     WINDOW = 60
 
-    def __init__(self, path):
+    def __init__(self, path, limit=None, window=None, min_interval=0):
         self.path = path
+        self.limit = self.LIMIT if limit is None else int(limit)
+        self.window = self.WINDOW if window is None else int(window)
+        self.min_interval = max(0.0, float(min_interval))
 
     def reserve(self):
         """Reserve an attempt; return zero if admitted, otherwise retry seconds."""
@@ -19,10 +22,17 @@ class JwtRateLimit:
                 db.execute("BEGIN IMMEDIATE")
                 db.execute("CREATE TABLE IF NOT EXISTS jwt_attempts (created REAL NOT NULL)")
                 now = time.time()
-                db.execute("DELETE FROM jwt_attempts WHERE created <= ?", (now - self.WINDOW,))
-                count, oldest = db.execute("SELECT COUNT(*), MIN(created) FROM jwt_attempts").fetchone()
-                if count >= self.LIMIT:
-                    return max(1, math.ceil(oldest + self.WINDOW - now))
+                db.execute("DELETE FROM jwt_attempts WHERE created <= ?", (now - self.window,))
+                count, oldest, latest = db.execute(
+                    "SELECT COUNT(*), MIN(created), MAX(created) FROM jwt_attempts").fetchone()
+                interval_wait = 0.0
+                if latest is not None and self.min_interval:
+                    interval_wait = max(0.0, latest + self.min_interval - now)
+                if count >= self.limit:
+                    window_wait = max(0.0, oldest + self.window - now)
+                    return max(1, math.ceil(max(window_wait, interval_wait)))
+                if interval_wait > 0:
+                    return max(1, math.ceil(interval_wait)) if interval_wait >= 1 else interval_wait
                 db.execute("INSERT INTO jwt_attempts VALUES (?)", (now,))
                 return 0
         finally:

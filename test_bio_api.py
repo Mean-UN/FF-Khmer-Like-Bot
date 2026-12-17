@@ -20,7 +20,7 @@ class BioTests(unittest.TestCase):
             args = session.post.call_args
             self.assertEqual(args.args[0],f'https://{host}/UpdateSocialBasicInfo')
             self.assertNotIn('verify',args.kwargs)
-            self.assertEqual(args.kwargs['headers']['ReleaseVersion'],'OB55')
+            self.assertEqual(args.kwargs['headers']['ReleaseVersion'],'OB56')
             plain = unpad(AES.new(lssj.G,AES.MODE_CBC,lssj.F).decrypt(args.kwargs['data']),16)
             self.assertTrue(plain.endswith(b'\x82\x01\x00'))
             decoded = lssj.BioData(); decoded.ParseFromString(plain)

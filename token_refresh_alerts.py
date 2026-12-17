@@ -64,6 +64,21 @@ def failure_report(set_name, slot, output=""):
     failed = field("Failed token", "Unknown (refresh interrupted)")
     skipped = skipped if skipped.isascii() and skipped.isdigit() else "0"
     failed = failed if failed.isascii() and failed.isdigit() else "Unknown (refresh interrupted)"
+    reasons = ""
+    for line in output.splitlines():
+        if not line.startswith("REFRESH_ERRORS "):
+            continue
+        try:
+            categories = json.loads(line[len("REFRESH_ERRORS "):])
+        except (ValueError, TypeError):
+            continue
+        if isinstance(categories, dict) and all(
+            isinstance(key, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key)
+            and type(count) is int and count >= 0
+            for key, count in categories.items()
+        ):
+            reasons = ", ".join(f"{key} ×{count}" for key, count in sorted(categories.items()) if count)
+            break
     stats = refresh_stats(output)
     extra = []
     if stats is not None:
@@ -78,7 +93,8 @@ def failure_report(set_name, slot, output=""):
     return "\n".join([f"⚠️ {label} TOKEN REFRESH FAILED", "━━━━━━━━━━━━━━━━━━",
                       "🔄 UID/PASS Token Refresh Report", "",
                       f"🔁 Duplicate skipped: {skipped}", f"❌ Failed token: {failed}",
-                      f"🆔 Duplicate UID: {duplicates[:1000]}", *extra])
+                      f"🆔 Duplicate UID: {duplicates[:1000]}",
+                      *([f"⚠️ Error categories: {reasons}"] if reasons else []), *extra])
 
 
 class TokenRefreshAlerts:

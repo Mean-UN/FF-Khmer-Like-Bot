@@ -29,7 +29,7 @@ class JwtProtocolTests(unittest.TestCase):
 
     def test_request_matches_reference(self):
         req = protocol.build_major_login_request('open', 'access')
-        self.assertEqual((req.open_id, req.access_token, req.client_version_code), ('open', 'access', '2024010012'))
+        self.assertEqual((req.open_id, req.access_token, req.client_version_code), ('open', 'access', '2019121489'))
         self.assertEqual(req.memory_available.version, 55)
         session = Mock()
         session.post.return_value.content = MajorLoginRes_pb2.MajorLoginRes(token='test-token').SerializeToString()
@@ -40,42 +40,41 @@ class JwtProtocolTests(unittest.TestCase):
         self.assertEqual(call.args[0], 'https://loginbp.ppmainecoonghj.com/MajorLogin')
         self.assertNotIn('Host', call.kwargs['headers'])
         plain = unpad(AES.new(protocol.PROTO_KEY, AES.MODE_CBC, protocol.PROTO_IV).decrypt(call.kwargs['data']), 16)
-        parsed = type(req)(); parsed.ParseFromString(plain)
-        self.assertEqual(parsed.access_token, 'access')
+        self.assertEqual(plain, protocol.build_ob56_major_login_request('open', 'access'))
 
-    def test_reference_login_sends_only_credential_fields(self):
-        req = protocol.build_login_request('open', 'access')
-        self.assertEqual([field.name for field, _ in req.ListFields()],
-                         ['open_id', 'open_id_type', 'access_token', 'origin_platform_type'])
-        self.assertEqual((req.open_id, req.open_id_type, req.access_token, req.origin_platform_type),
-                         ('open', '4', 'access', '4'))
+    def test_ob56_login_sends_full_body_and_ob56_headers(self):
+        body = protocol.build_ob56_major_login_request('open', 'access', 'BD', 'bn')
+        self.assertIn(b'1.135.3', body)
+        self.assertIn(b'2019121489', body)
+        self.assertIn(b'open', body)
+        self.assertIn(b'access', body)
+        self.assertIn(b'c8e41b7a93f02d56e1a94c7b8203f5d1', body)
         session = Mock()
         session.post.return_value.content = MajorLoginRes_pb2.MajorLoginRes(token='test-token').SerializeToString()
         protocol.major_login(session, 'open', 'access')
         call = session.post.call_args
         headers = call.kwargs['headers']
-        self.assertEqual(headers['PlAy_VeR'], '1.132.1')
-        self.assertEqual(headers['Ob_VeR'], protocol.RELEASE_VERSION)
-        self.assertEqual(headers['ReleaseVersion'], protocol.RELEASE_VERSION)
-        self.assertEqual(headers['X-Ga-Sv'], '1789534056')
+        self.assertEqual(headers['PlAy_VeR'], '1.135.3')
+        self.assertEqual(headers['Ob_VeR'], 'OB56')
+        self.assertEqual(headers['ReleaseVersion'], 'OB56')
+        self.assertEqual(headers['X-Ga-Sv'], str(int(protocol.time.time())))
         self.assertEqual(headers['Authorization'], 'Bearer')
         self.assertEqual(headers['X-Unity-Version'], '2018.4.12f1')
         plain = unpad(AES.new(protocol.PROTO_KEY, AES.MODE_CBC, protocol.PROTO_IV).decrypt(call.kwargs['data']), 16)
-        parsed = protocol.MajorLoginReq_pb2.MajorLogin(); parsed.ParseFromString(plain)
-        self.assertEqual([field.name for field, _ in parsed.ListFields()],
-                         ['open_id', 'open_id_type', 'access_token', 'origin_platform_type'])
-        self.assertEqual(plain, protocol.build_login_request('open', 'access').SerializeToString())
+        self.assertEqual(plain, protocol.build_ob56_major_login_request('open', 'access'))
+        self.assertIn(b'c8e41b7a93f02d56e1a94c7b8203f5d1', plain)
 
     def test_login_falls_back_to_fingerprint_host(self):
         import requests
         token = MajorLoginRes_pb2.MajorLoginRes(token='test-token').SerializeToString()
         session = Mock()
         failure = Mock(); failure.raise_for_status.side_effect = requests.HTTPError('boom')
-        session.post.side_effect = [failure, Mock(content=token)]
+        failure2 = Mock(); failure2.raise_for_status.side_effect = requests.HTTPError('still failing')
+        session.post.side_effect = [failure, failure2, Mock(content=token)]
         self.assertEqual(protocol.major_login(session, 'open', 'access')['token'], 'test-token')
         self.assertEqual([call.args[0] for call in session.post.call_args_list],
-                         [protocol.MAJOR_LOGIN_URL, *protocol.MAJOR_LOGIN_FALLBACK_URLS])
-        fallback = session.post.call_args_list[1]
+                         [protocol.MAJOR_LOGIN_URL, protocol.MAJOR_LOGIN_URL, *protocol.MAJOR_LOGIN_FALLBACK_URLS])
+        fallback = session.post.call_args_list[2]
         plain = unpad(AES.new(protocol.PROTO_KEY, AES.MODE_CBC, protocol.PROTO_IV).decrypt(fallback.kwargs['data']), 16)
         parsed = protocol.MajorLoginReq_pb2.MajorLogin(); parsed.ParseFromString(plain)
         self.assertEqual(parsed.client_version_code, protocol.CLIENT_VERSION_CODE)
@@ -89,15 +88,34 @@ class JwtProtocolTests(unittest.TestCase):
         for url in (protocol.MAJOR_LOGIN_URL, *protocol.MAJOR_LOGIN_FALLBACK_URLS):
             self.assertIn(url, str(caught.exception))
 
+    def test_major_login_429_preserves_retry_after_without_fallback(self):
+        import requests
+        response = requests.Response()
+        response.status_code = 429
+        response.headers['Retry-After'] = '120'
+        session = Mock()
+        session.post.return_value = response
+        with self.assertRaises(requests.HTTPError) as caught:
+            protocol.major_login(session, 'open', 'access')
+        self.assertIs(caught.exception.response, response)
+        session.post.assert_called_once()
+
     def test_response_encodings_preserve_api_fields(self):
-        raw = MajorLoginRes_pb2.MajorLoginRes(account_id=123, lock_region='SG', token='test-token', server_url='https://example.test').SerializeToString()
+        raw = MajorLoginRes_pb2.MajorLoginRes(
+            account_id=123, lock_region='SG', token='test-token',
+            server_url='https://example.test', tp_url_2='https://tp.example.test',
+            aux=MajorLoginRes_pb2.MajorLoginRes.AuxInfo(region='SG', f2=2), auth=b'auth-data').SerializeToString()
         encrypt = lambda b: AES.new(protocol.PROTO_KEY, AES.MODE_CBC, protocol.PROTO_IV).encrypt(pad(b, 16))
-        for data in (raw, b'junk\xff'+raw, gzip.compress(raw), zlib.compress(raw), zlib.compress(raw)[2:-4], encrypt(raw), encrypt(gzip.compress(raw))):
+        prefixed = bytes(protocol.RESPONSE_PREFIX_SIZE) + raw
+        for data in (raw, b'junk\xff'+raw, prefixed, gzip.compress(raw), zlib.compress(raw), zlib.compress(raw)[2:-4], encrypt(raw), encrypt(gzip.compress(raw))):
             with self.subTest(data=data):
                 parsed = protocol.parse_login_response(data)
                 self.assertEqual(parsed['account_id'], '123')
                 self.assertEqual(parsed['lock_region'], 'SG')
                 self.assertEqual(parsed['token'], 'test-token')
+                self.assertEqual(parsed['tp_url_2'], 'https://tp.example.test')
+                self.assertEqual(parsed['aux']['region'], 'SG')
+                self.assertEqual(parsed['auth'], 'YXV0aC1kYXRh')
 
     def test_missing_token_rejected(self):
         for raw in (b'', b'BR_LOGIN_VERSION_NOT_ALLOW', MajorLoginRes_pb2.MajorLoginRes(account_id=123).SerializeToString()):
@@ -138,6 +156,19 @@ class JwtProtocolTests(unittest.TestCase):
                          [protocol.OAUTH_URL, *protocol.OAUTH_FALLBACK_URLS])
         self.assertEqual(session.post.call_args_list[1].kwargs['data']['uid'], '123')
 
+    def test_oauth_429_does_not_send_immediate_fallback_request(self):
+        import requests
+        session = Mock()
+        response = Mock(status_code=429, headers={"Retry-After": "10"})
+        failure = requests.HTTPError("rate limited", response=response)
+        failed_response = Mock()
+        failed_response.raise_for_status.side_effect = failure
+        session.post.return_value = failed_response
+        with self.assertRaises(requests.HTTPError) as caught:
+            protocol.generate_access_token(session, '123', 'pw', 'secret')
+        self.assertIs(caught.exception.response, response)
+        session.post.assert_called_once()
+
     def test_oauth_failure_names_both_hosts(self):
         session=Mock(); session.post.return_value.json.return_value={'error':'invalid'}
         with self.assertRaises(ValueError) as caught:
@@ -150,18 +181,19 @@ class JwtRouteTests(unittest.TestCase):
     def test_routes_and_refresh(self):
         import lssj
         client=lssj.app.test_client()
-        with patch.object(lssj, 'validate_like_jwt', return_value={'profile_http_status':200}), patch.object(protocol, 'generate_access_token', return_value=({'open_id':'open'}, 'open', 'access')), patch.object(protocol, 'inspect_token', return_value={'open_id':'open'}), patch.object(protocol, 'major_login', return_value={'account_id':'123', 'lock_region':'SG', 'token':'test-token'}):
+        with patch.object(lssj.token_refresh_rate_limit, 'wait'), patch.object(protocol, 'generate_access_token', return_value=({'open_id':'open'}, 'open', 'access')), patch.object(protocol, 'inspect_token', return_value={'open_id':'open'}), patch.object(protocol, 'major_login', return_value={'account_id':'123', 'lock_region':'SG', 'token':'test-token'}):
             for response in (client.get('/jwt?uid=123&pw=pw'), client.post('/jwt', json={'access_token':'access'})):
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(response.json['MajorLogin']['jwt_token'], 'test-token')
-            self.assertEqual(lssj.fetch_guest_jwt_for_like('123','pw')['region'], 'SG')
+                self.assertNotIn('TokenValidation', response.json)
+            refreshed = lssj.fetch_guest_jwt_for_like('123','pw')
+            self.assertEqual(refreshed['region'], 'SG')
+            self.assertNotIn('validation', refreshed)
         self.assertEqual(client.get('/jwt').status_code, 400)
         with patch.object(protocol, 'inspect_token', return_value={'open_id':'open'}), patch.object(protocol, 'major_login', side_effect=ValueError('no token')):
             self.assertEqual(client.post('/jwt', json={'access_token':'access'}).status_code, 502)
 
-
-
-class JwtValidationTests(unittest.TestCase):
+class JwtRefreshTests(unittest.TestCase):
     def token(self, **overrides):
         import time
         claims = {'account_id':123, 'lock_region':'SG', 'exp':int(time.time())+3600}
@@ -169,41 +201,17 @@ class JwtValidationTests(unittest.TestCase):
         payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).rstrip(b'=').decode()
         return 'eyJhbGciOiJIUzI1NiJ9.'+payload+'.'+base64.urlsafe_b64encode(b'x'*32).rstrip(b'=').decode()
 
-    def test_profile_acceptance_required(self):
+    def test_refresh_returns_jwt_without_profile_validation_call(self):
         import lssj
-        profile = lssj.like_count_pb2.Info()
-        profile.AccountInfo.UID = 123
         session = Mock()
-        session.post.return_value.content = profile.SerializeToString()
-        session.post.return_value.status_code = 200
-        result = lssj.validate_like_jwt(session, self.token(), '123', 'SG')
-        self.assertEqual(result['profile_http_status'], 200)
-        self.assertFalse(result['like_profile_verified'])
-        self.assertTrue(session.post.call_args.args[0].endswith('/GetPlayerPersonalShow'))
-
-    def test_401_never_passes_refresh(self):
-        import lssj, requests
-        session = Mock()
-        response = Mock(status_code=401)
-        session.post.return_value.raise_for_status.side_effect = requests.HTTPError(response=response)
-        with patch.object(protocol, 'generate_access_token', return_value=({},'open','access')), patch.object(protocol, 'major_login', return_value={'token':self.token(),'account_id':'123','lock_region':'SG'}):
-            with self.assertRaises(requests.HTTPError):
-                lssj.fetch_guest_jwt_for_like('guest','password',session=session)
-
-    def test_expired_or_mismatched_metadata_rejected_before_request(self):
-        import lssj
-        for token in (self.token(exp=1), self.token(exp=None), self.token(account_id=456), self.token(lock_region='BR'), self.token()+'H', 'not-a-jwt'):
-            session=Mock()
-            with self.subTest(token_type=token[-10:]), self.assertRaises(ValueError):
-                lssj.validate_like_jwt(session, token, '123', 'SG')
-            session.post.assert_not_called()
-
-    def test_wrong_profile_cannot_validate(self):
-        import lssj
-        session=Mock()
-        session.post.return_value.content=lssj.like_count_pb2.Info().SerializeToString()
-        with self.assertRaises(ValueError):
-            lssj.validate_like_jwt(session, self.token(), '123', 'SG')
+        token = self.token()
+        with patch.object(lssj.token_refresh_rate_limit, 'wait'), \
+             patch.object(protocol, 'generate_access_token', return_value=({}, 'open', 'access')), \
+             patch.object(protocol, 'major_login', return_value={'token':token, 'account_id':'123', 'lock_region':'SG'}):
+            result = lssj.fetch_guest_jwt_for_like('123', 'password', session=session)
+        self.assertEqual(result['token'], token)
+        self.assertNotIn('validation', result)
+        session.post.assert_not_called()
 
     def test_unframed_regex_token_is_rejected(self):
         with self.assertRaises(ValueError):
