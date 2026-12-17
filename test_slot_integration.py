@@ -96,7 +96,10 @@ class SlotIntegrationTests(unittest.TestCase):
         self.assertEqual(self.tracker.snapshot(2)["used"], 0)
 
     def test_auth_failure_identifies_slot_and_releases_capacity(self):
-        with patch.object(lssj, "fetch_like_info_with_tokens", side_effect=RuntimeError("401 Unauthorized")):
+        async def rejected(*args, **kwargs):
+            return [401]
+        with patch.object(lssj, "fetch_like_info_with_tokens", side_effect=RuntimeError("401 Unauthorized")), \
+             patch.object(lssj, "send_like_requests", side_effect=rejected):
             result, order = self.auto()
         self.assertFalse(result)
         self.ns["run_token_update"].assert_called_once_with("likeff", 1)
@@ -117,6 +120,23 @@ class SlotIntegrationTests(unittest.TestCase):
     def test_other_api_does_not_consume_slot(self):
         self.api("like", {"uid": "123"})
         self.assertEqual(self.tracker.snapshot(1)["used"], 0)
+
+    def test_like_api_continues_when_profile_metrics_are_unavailable(self):
+        with patch.object(lssj, "fetch_like_info_with_tokens", side_effect=RuntimeError("profile HTTP 500")):
+            response = self.api("like", {"uid": "123"})
+        self.assertTrue(response["success"])
+        self.assertEqual(response["LikesGivenByAPI"], 1)
+        self.assertFalse(response["profile_metrics_available"])
+        self.assertEqual(self.tracker.snapshot(1)["used"], 0)
+
+    def test_profile_count_failure_does_not_block_likeff_send(self):
+        with patch.object(lssj, "fetch_like_info_with_tokens", side_effect=RuntimeError("profile HTTP 500")):
+            response = self.api("likeff", {"uid": "123"})
+        self.assertTrue(response["success"])
+        self.assertEqual(response["LikesGivenByAPI"], 1)
+        self.assertFalse(response["profile_metrics_available"])
+        self.assertEqual(response["likes_count_source"], "http_200_estimate")
+        self.assertEqual(self.tracker.snapshot(1)["used"], 1)
 
     def test_concurrent_reservations_and_reset(self):
         with ThreadPoolExecutor(max_workers=8) as pool:

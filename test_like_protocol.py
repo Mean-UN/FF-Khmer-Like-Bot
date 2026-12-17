@@ -48,6 +48,13 @@ class LikeProtocolTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await lssj.send_like_requests('123', 'BD'), [200])
             login.assert_awaited_once_with('BD')
 
+    async def test_profile_read_fallbacks_are_bounded(self):
+        with patch.object(lssj, 'fetch_like_info', new_callable=AsyncMock, side_effect=RuntimeError('profile unavailable')) as fetch, \
+             patch.object(lssj, 'RtY', new_callable=AsyncMock, return_value=('fallback', 'SG', 'unused')):
+            with self.assertRaisesRegex(RuntimeError, 'profile unavailable'):
+                await lssj.fetch_like_info_with_tokens('123', 'SG', [f'token-{i}' for i in range(220)])
+        self.assertEqual(fetch.await_count, 4)  # Three saved tokens plus regional fallback.
+
 
 class LikeBatchDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
     async def test_all_220_tokens_sent_with_bounded_concurrency_and_shared_client(self):

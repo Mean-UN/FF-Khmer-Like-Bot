@@ -33,6 +33,14 @@ class LikeApiSecurityTests(unittest.TestCase):
             for endpoint in ('like', 'likeff'):
                 self.assertEqual(lssj.app.test_client().get('/' + endpoint).status_code, 503)
 
+    def test_likeff_without_configured_tokens_returns_service_unavailable(self):
+        with patch.dict(os.environ, {'LIKE_API_KEY': 'test-secret'}), \
+             patch.object(lssj, 'get_cached_region', return_value='SG'), \
+             patch.object(lssj, 'load_like_tokens', return_value=[]):
+            response = lssj.app.test_client().get('/likeff?uid=123', headers={'X-API-Key': 'test-secret'})
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json['code'], 'LIKEFF_TOKENS_NOT_CONFIGURED')
+
     def test_bot_sends_key_only_to_like_endpoints(self):
         source = ast.parse(Path('telegram_bot.py').read_text(encoding='utf-8'))
         function = next(node for node in source.body if isinstance(node, ast.FunctionDef) and node.name == 'call_api')

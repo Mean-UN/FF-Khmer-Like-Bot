@@ -1322,7 +1322,10 @@ async def fetch_like_info(uid, region, token=None):
 async def fetch_like_info_with_tokens(uid, region, tokens=None):
     candidates = []
     seen = set()
-    for token in tokens or []:
+    # Profile reads are only needed for before/after counters. Trying every
+    # token in a large slot can turn one upstream profile failure into hundreds
+    # of sequential requests. A few candidates plus the regional token suffice.
+    for token in (tokens or [])[:3]:
         if token and token not in seen:
             seen.add(token)
             candidates.append(token)
@@ -1570,7 +1573,10 @@ def run_like_api(token_file, endpoint_name, auto_slot=False):
                 candidate: load_like_tokens(token_file=token_file, slot=candidate)
                 for candidate in range(1, LIKEFF_SLOT_COUNT + 1)
             }
-            reservation = tracker.reserve([candidate for candidate, tokens in configured_tokens.items() if tokens])
+            eligible_slots = [candidate for candidate, tokens in configured_tokens.items() if tokens]
+            if not eligible_slots:
+                return jsonify({"success": False, "error": "No likeff tokens are configured", "code": "LIKEFF_TOKENS_NOT_CONFIGURED"}), 503
+            reservation = tracker.reserve(eligible_slots)
             slot = reservation[2]
             slot_new = True
 
@@ -1579,19 +1585,39 @@ def run_like_api(token_file, endpoint_name, auto_slot=False):
             slot_msg = f" for slot {slot}" if slot else ""
             return jsonify({"success": False, "error": f"No {endpoint_name} tokens configured{slot_msg}"}), 503
 
-        before = asyncio.run(fetch_like_info_with_tokens(uid, region, like_tokens))
-        before_info = get_like_account_info(before)
-        before_likes = int(before_info.get("Likes", 0) or 0)
+        before_likes = None
+        try:
+            before = asyncio.run(fetch_like_info_with_tokens(uid, region, like_tokens))
+            before_info = get_like_account_info(before)
+            before_likes = int(before_info.get("Likes", 0) or 0)
+        except Exception as exc:
+            FAHHHH.logger.warning("Like profile count before request unavailable (%s)", type(exc).__name__)
 
         results = asyncio.run(send_like_requests(uid, region, tokens=like_tokens))
 
-        after = asyncio.run(fetch_like_info_with_tokens(uid, region, like_tokens))
-        after_info = get_like_account_info(after)
-        after_likes = int(after_info.get("Likes", 0) or 0)
-        likes_given = after_likes - before_likes
+        after_info = {}
+        after_likes = None
+        try:
+            after = asyncio.run(fetch_like_info_with_tokens(uid, region, like_tokens))
+            after_info = get_like_account_info(after)
+            after_likes = int(after_info.get("Likes", 0) or 0)
+        except Exception as exc:
+            FAHHHH.logger.warning("Like profile count after request unavailable (%s)", type(exc).__name__)
+
+        send_summary = summarize_like_results(results, like_tokens)
+        profile_metrics_available = before_likes is not None and after_likes is not None
+        if profile_metrics_available:
+            likes_given = max(0, after_likes - before_likes)
+            likes_count_source = "profile_delta"
+        else:
+            # When the profile service is unavailable, report accepted HTTP
+            # requests as an estimate so the API can still complete the send.
+            likes_given = send_summary["http_200"]
+            likes_count_source = "http_200_estimate"
+        request_accepted = send_summary["http_200"] > 0 or likes_given > 0
 
         payload = {
-            "success": True,
+            "success": request_accepted,
             "LikesGivenByAPI": likes_given,
             "LikesafterCommand": after_likes,
             "LikesbeforeCommand": before_likes,
@@ -1602,8 +1628,14 @@ def run_like_api(token_file, endpoint_name, auto_slot=False):
             "slot": slot,
             "slot_new": slot_new,
             "tokens_used": len(like_tokens),
-            "send_results": summarize_like_results(results, like_tokens),
+            "profile_metrics_available": profile_metrics_available,
+            "likes_count_source": likes_count_source,
+            "send_results": send_summary,
         }
+        if not request_accepted:
+            counts = send_summary["http_status_counts"]
+            detail = ", ".join(f"HTTP {code}: {count}" for code, count in sorted(counts.items()))
+            payload["error"] = "LikeProfile requests were rejected" + (f" ({detail})" if detail else "")
 
         if auto_slot and slot:
             usage = tracker.finish(reservation, likes_given)
@@ -1611,7 +1643,7 @@ def run_like_api(token_file, endpoint_name, auto_slot=False):
             payload["usage"] = usage
             payload["slot_usage"] = f"{usage['used']}/{usage['max_limit']}"
 
-        return jsonify(payload), 200
+        return jsonify(payload), 200 if request_accepted else 502
     except Exception as e:
         return jsonify({"success": False, "error": str(e), "slot": slot}), 500
 
